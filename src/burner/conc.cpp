@@ -7,6 +7,15 @@
 #define HW_SNES ( ((BurnDrvGetHardwareCode() & HARDWARE_PUBLIC_MASK) == HARDWARE_SNES) )
 #define HW_GGENIE ( HW_NES || HW_SNES )
 
+// for older gcc compilers on windows...
+#ifndef _tcstoll
+ #ifdef _tcstoul
+   #define _tcstoll _tcstoul
+ #else
+   #define _tcstoll _tcstol
+ #endif
+#endif
+
 static CheatInfo* pCurrentCheat = NULL;
 static CheatInfo* pPreviousCheat = NULL;
 
@@ -29,7 +38,7 @@ static bool SkipComma(TCHAR** s)
 
 static void CheatError(TCHAR* pszFilename, INT32 nLineNumber, CheatInfo* pCheat, TCHAR* pszInfo, TCHAR* pszLine)
 {
-#if defined (BUILD_WIN32)
+#if defined (BUILD_WIN32) || defined (BUILD_QT)
 	FBAPopupAddText(PUF_TEXT_NO_TRANSLATE, _T("Cheat file %s is malformed.\nPlease remove or repair the file.\n\n"), pszFilename);
 	if (pCheat) {
 		FBAPopupAddText(PUF_TEXT_NO_TRANSLATE, _T("Parse error at line %i, in cheat \"%s\".\n"), nLineNumber, pCheat->szCheatName);
@@ -106,7 +115,7 @@ static void CheatLinkNewNode(TCHAR *szDerp)
 
 static INT32 ConfigParseFile(TCHAR* pszFilename)
 {
-#define INSIDE_NOTHING (0xFFFF & (1 << ((sizeof(TCHAR) * 8) - 1)))
+#define INSIDE_NOTHING ((TCHAR)(0xFFFF & (1 << ((sizeof(TCHAR) * 8) - 1))))
 
 	TCHAR szLine[8192];
 	TCHAR* s;
@@ -121,10 +130,12 @@ static INT32 ConfigParseFile(TCHAR* pszFilename)
 	if (NULL == pszReadMode) pszReadMode = _T("rt");
 
 	FILE* h = _tfopen(pszFilename, pszReadMode);
+
 	TCHAR* pszFileHeading = getFilenameFromPath(pszFilename);
+	TCHAR szAlternative[MAX_PATH] = { 0 };
+
 	if (h == NULL) {
 		if ((BurnDrvGetFlags() & BDF_CLONE) && BurnDrvGetText(DRV_PARENT)) {
-			TCHAR szAlternative[MAX_PATH] = { 0 };
 			_stprintf(szAlternative, _T("%s%s.ini"), szAppCheatsPath, BurnDrvGetText(DRV_PARENT));
 
 			pszReadMode = AdaptiveEncodingReads(szAlternative);
@@ -284,7 +295,8 @@ static INT32 ConfigParseFile(TCHAR* pszFilename)
 				INT32 nCurrentAddress = 0;
 				bool bOK = true;
 				while (nCurrentAddress < CHEAT_MAX_ADDRESS) {
-					INT32 nCPU = 0, nAddress = 0, nValue = 0;
+					INT32 nCPU = 0, nValue = 0;
+					UINT32 nAddress = 0;
 
 					if (SkipComma(&s)) {
 						if (HW_GGENIE) {
@@ -312,7 +324,7 @@ static INT32 ConfigParseFile(TCHAR* pszFilename)
 							s = t;
 
 							SkipComma(&s);
-							nAddress = _tcstol(s, &t, 0);	// Address
+							nAddress = _tcstoll(s, &t, 0);	// Address
 							if (t == s) {
 								bOK = false;
 								CheatError(pszFilename, nLine, pCurrentCheat, _T("address omitted"), szLine);
@@ -390,9 +402,9 @@ static INT32 ConfigParseNebulaFile(TCHAR* pszFilename)
 
 	FILE *fp = _tfopen(pszFilename, pszReadMode);
 	TCHAR* pszFileHeading = getFilenameFromPath(pszFilename);
+	TCHAR szAlternative[MAX_PATH] = { 0 };
 	if (fp == NULL) {
 		if ((BurnDrvGetFlags() & BDF_CLONE) && BurnDrvGetText(DRV_PARENT)) {
-			TCHAR szAlternative[MAX_PATH] = { 0 };
 			_stprintf(szAlternative, _T("%s%s.dat"), szAppCheatsPath, BurnDrvGetText(DRV_PARENT));
 
 			pszReadMode = AdaptiveEncodingReads(szAlternative);
@@ -528,6 +540,7 @@ static INT32 ConfigParseMAMEFile_internal(FILE *fz, const TCHAR *pszFileHeading,
 #define AddressInfo()	\
 	INT32 k = (flags >> 20) & 3;	\
 	INT32 cpu = (flags >> 24) & 0x1f; \
+	if ((flags & 0xf0000000) == 0x80000000) cpu = (flags >> 26) & 3; \
 	if (cpu > 3) cpu = 0; \
 	for (INT32 i = 0; i < k+1; i++) {	\
 		pCurrentCheat->pOption[n]->AddressInfo[nCurrentAddress].nCPU = cpu;	\
@@ -941,9 +954,9 @@ static INT32 ConfigParseVCT(TCHAR* pszFilename)
 
 	FILE* h = _tfopen(pszFilename, pszReadMode);
 	TCHAR* pszFileHeading = getFilenameFromPath(pszFilename);
+	TCHAR szAlternative[MAX_PATH] = { 0 };
 	if (h == NULL) {
 		if ((BurnDrvGetFlags() & BDF_CLONE) && BurnDrvGetText(DRV_PARENT)) {
-			TCHAR szAlternative[MAX_PATH] = { 0 };
 			_stprintf(szAlternative, _T("%s%s.vct"), szAppCheatsPath, BurnDrvGetText(DRV_PARENT));
 
 			pszReadMode = AdaptiveEncodingReads(szAlternative);

@@ -1,5 +1,4 @@
 // FB Neo Sega CD / Mega CD add-on
-// Ported from the ares Mega CD core (ISC license)
 
 #include "burnint.h"
 #include "m68000_intf.h"
@@ -21,10 +20,12 @@ INT32 (*SegaCDMainCycles)() = NULL;
 static UINT8 *AllMemScd = NULL;
 static UINT8 *PrgRam;		// 512KiB, Sek byte order (directly mapped on the sub cpu)
 static UINT16 *WordRam;		// 256KiB
+static UINT16 *WramFetch;	// opcode fetch copy of the word ram owned by a cpu, linear and in Sek byte order
 static UINT16 *CdcRam;		// 16KiB
 static UINT8 *PcmRam;		// 64KiB
 static UINT8 *BackupRam;	// 8KiB
 static UINT8 *BiosRom;
+static UINT32 scd_base = 0;	// main cpu address of the mega cd area: 0 (cd boot), 0x400000 (cartridge boot, mode 1)
 
 static INT32 scd_bios_index = 0;
 static INT32 main_clock = MAIN_NTSC;
@@ -130,6 +131,13 @@ static INT32 toc_first = 0, toc_last = 0, toc_leadout = 0;
 static INT32 toc_lba[100];		// index 1
 static INT32 toc_start[100];	// index 0, the pregap belongs to the track
 static UINT8 toc_isdata[100];
+
+// disc tray, driven by the frontend (multi-disc games)
+#define TRAY_CLOSE_FRAMES	60
+static UINT8 tray_open = 0;
+static UINT8 tray_timer = 0;
+static UINT32 tray_changes = 0;	// not saved, follow the frontend
+static UINT8 tray_request = 0;
 
 // graphics asic (stamp rotation / scaling)
 struct scd_gpu {
@@ -241,6 +249,74 @@ static inline void prg_write(UINT32 a, UINT16 d, INT32 upper, INT32 lower)
 	if (lower) PrgRam[(a | 1) ^ 1] = d & 0xff;
 }
 
+// Cyclone can only run code from directly mapped memory: word ram (2M: all of it, 1M: the main cpu
+// bank, de-interleaved) is copied in WramFetch, mapped for opcode fetches only while the cpu owns it.
+// Reads and writes keep going through the handlers.
+static inline void wram_fetch_update(UINT32 idx)
+{
+	idx &= 0x1ffff;
+	if (wram_mode == 0) {
+		WramFetch[idx] = BURN_ENDIAN_SWAP_INT16(WordRam[idx]);
+	} else if ((idx & 1) == wram_select) {
+		WramFetch[idx >> 1] = BURN_ENDIAN_SWAP_INT16(WordRam[idx]);
+	}
+}
+
+static void wram_fetch_rebuild()
+{
+	if (wram_mode == 0) {
+		for (INT32 i = 0; i < 0x20000; i++)
+			WramFetch[i] = BURN_ENDIAN_SWAP_INT16(WordRam[i]);
+	} else {
+		for (INT32 i = 0; i < 0x10000; i++)
+			WramFetch[i] = BURN_ENDIAN_SWAP_INT16(WordRam[(i << 1) | wram_select]);
+	}
+}
+
+static INT32 main_fetch_state = -1;
+static INT32 sub_fetch_state = -1;
+
+// cpu #0 must be open
+static void main_fetch_map()
+{
+	INT32 state = (wram_mode << 0) | (wram_switch << 1) | (sub_request << 2) | (pram_bank << 3);
+	if (state == main_fetch_state) return;
+	main_fetch_state = state;
+
+	for (INT32 i = 0; i < 8; i++) { // mirrors every 256KB
+		UINT32 w = scd_base + 0x200000 + i * 0x40000;
+		if (wram_mode) {
+			SekMapMemory((UINT8*)WramFetch, w, w + 0x1ffff, MAP_FETCH);
+			SekMapHandler(5, w + 0x20000, w + 0x3ffff, MAP_FETCH); // cell-mapped views
+		} else if (wram_switch == 0) {
+			SekMapMemory((UINT8*)WramFetch, w, w + 0x3ffff, MAP_FETCH);
+		} else {
+			SekMapHandler(5, w, w + 0x3ffff, MAP_FETCH);
+		}
+
+		UINT32 p = scd_base + 0x020000 + i * 0x40000;
+		if (sub_request) {
+			SekMapMemory(PrgRam + (pram_bank << 17), p, p + 0x1ffff, MAP_FETCH);
+		} else {
+			SekMapHandler(5, p, p + 0x1ffff, MAP_FETCH);
+		}
+	}
+}
+
+// cpu #1 must be open
+static void sub_fetch_map()
+{
+	INT32 state = (wram_mode == 0 && wram_switch == 1);
+	if (state == sub_fetch_state) return;
+	sub_fetch_state = state;
+
+	if (state) {
+		SekMapMemory((UINT8*)WramFetch, 0x080000, 0x0bffff, MAP_FETCH);
+	} else {
+		SekMapHandler(0, 0x080000, 0x0bffff, MAP_FETCH);
+	}
+}
+
 static inline void wram_write(UINT32 idx, UINT16 d, INT32 upper, INT32 lower)
 {
 	UINT16 *p = &WordRam[idx & 0x1ffff];
@@ -251,6 +327,7 @@ static inline void wram_write(UINT32 idx, UINT16 d, INT32 upper, INT32 lower)
 	} else if (lower) {
 		*p = (*p & 0xff00) | (d & 0x00ff);
 	}
+	wram_fetch_update(idx);
 }
 
 // 1Mbit mode, main cpu side: 0x220000-0x23ffff are cell-mapped views of the bank
@@ -274,13 +351,18 @@ static UINT32 wram_main_1m_index(UINT32 a)
 // -------------------------------------------------------------------------
 // table of contents
 
-static void toc_build()
+static void toc_clear()
 {
 	disc_present = 0;
 	toc_first = toc_last = toc_leadout = 0;
 	memset(toc_lba, 0, sizeof(toc_lba));
 	memset(toc_start, 0, sizeof(toc_start));
 	memset(toc_isdata, 0, sizeof(toc_isdata));
+}
+
+static void toc_build()
+{
+	toc_clear();
 
 	UINT8 *toc = CDEmuReadTOC(CDEmuTOC_FIRSTLAST);
 	if (toc == NULL) return;
@@ -455,6 +537,7 @@ static void cdc_transfer_dma()
 		case 7:
 			if (wram_mode == 0) {
 				WordRam[(cdc.tr_address >> 1) & 0x1ffff] = data;
+				wram_fetch_update(cdc.tr_address >> 1);
 			} else {
 				sub_write16(0x0c0000 | (cdc.tr_address & 0x1fffe), data, 1, 1);
 			}
@@ -698,9 +781,11 @@ static void cdd_update_audio()
 	INT32 want = (cdd.io_status == CDD_PLAYING) && track_is_audio(cdd.io_track);
 
 	if (want) {
+		// the cd backend counts the pregap in the previous track, it can't start there: wait for index 1
+		if (cdd.io_sector < toc_lba[cdd.io_track]) return;
+
 		if (!cdd.audio_playing || (CDEmuGetStatus() != playing && cdd.audio_track != cdd.io_track)) {
 			INT32 aba = cdd.io_sector + 150;
-			if (aba < 0) aba = 0;
 			CDEmuPlay(dec2bcd(aba / (75 * 60)), dec2bcd((aba / 75) % 60), dec2bcd(aba % 75));
 			cdd.audio_playing = 1;
 			cdd.audio_track = cdd.io_track;
@@ -837,6 +922,28 @@ static void cdd_seek(INT32 seek_status)
 	cdd_status_clear(2);
 }
 
+static void cdd_insert()
+{
+	if (!disc_present) {
+		cdd.io_status = CDD_NO_DISC;
+		return;
+	}
+
+	// start right before the pregap so that reading the toc completes quickly
+	cdd.io_status = CDD_READING_TOC;
+	cdd.io_sector = -151;
+	cdd.io_track = 0;
+}
+
+static void tray_close()
+{
+	tray_open = 0;
+	tray_timer = 0;
+	toc_build();
+	cdd_insert();
+	bprintf(0, _T("Sega CD: tray closed, %s\n"), disc_present ? _T("disc loaded") : _T("no disc"));
+}
+
 static void cdd_process()
 {
 	if (!cdd_valid()) {
@@ -943,30 +1050,35 @@ static void cdd_process()
 				cdd_status_clear(2);
 			break;
 
+			case 0xc: // close tray
+				if (tray_open) tray_close();
+				if (!tray_open) cdd.io_status = disc_present ? CDD_STOPPED : CDD_NO_DISC; // stopped once, then the toc is read
+				cdd.status[1] = 0x0;
+				cdd_status_clear(2);
+			break;
+
+			case 0xd: // open tray
+				cdd.io_status = CDD_DOOR_OPENED;
+				cdd.io_sector = 0;
+				cdd.io_track = 0;
+				cdd.status[1] = 0x0;
+				cdd_status_clear(2);
+			break;
+
 			default:
 				cdd.io_status = CDD_COMMAND_ERROR;
 			break;
 		}
 	}
 
+	// nothing can be done while the tray is open
+	if (tray_open) cdd.io_status = CDD_DOOR_OPENED;
+
 	cdd.status[0] = cdd.io_status;
 	cdd_checksum();
 	cdd.status_pending = 1;
 
 	cdd_update_audio();
-}
-
-static void cdd_insert()
-{
-	if (!disc_present) {
-		cdd.io_status = CDD_NO_DISC;
-		return;
-	}
-
-	// start right before the pregap so that reading the toc completes quickly
-	cdd.io_status = CDD_READING_TOC;
-	cdd.io_sector = -151;
-	cdd.io_track = 0;
 }
 
 static void cdd_power()
@@ -982,7 +1094,42 @@ static void cdd_power()
 	cdd.dac_attenuated = 0x4000;
 
 	cdd_insert();
+	if (tray_open) cdd.io_status = CDD_DOOR_OPENED;
 	cdd_checksum();
+}
+
+// the frontend swaps discs between frames, either in one go or through an open/close sequence.
+// the tray is motorized: the bios can close it by itself, even while the frontend keeps it open.
+static void scd_tray_update()
+{
+	INT32 request = CDEmuIsTrayOpen();
+	INT32 open = request && !tray_request;
+
+	tray_request = request;
+
+	if (tray_changes != CDEmuGetDiscChanges()) {
+		tray_changes = CDEmuGetDiscChanges();
+		open = 1;
+	}
+
+	if (open) {
+		if (!tray_open) {
+			if (cdd.audio_playing) CDEmuStop();
+			cdd.audio_playing = 0;
+			toc_clear();
+			cdd.io_status = CDD_DOOR_OPENED;
+			cdd.io_sector = 0;
+			cdd.io_track = 0;
+			tray_open = 1;
+			bprintf(0, _T("Sega CD: tray opened\n"));
+		}
+		tray_timer = TRAY_CLOSE_FRAMES;
+		return;
+	}
+
+	if (tray_open && !request && --tray_timer == 0) {
+		tray_close();
+	}
 }
 
 // -------------------------------------------------------------------------
@@ -1016,6 +1163,7 @@ static inline void gpu_write(UINT32 address, UINT8 data)
 	INT32 shift = 12 - ((address & 3) << 2);
 	UINT16 *p = &WordRam[address >> 2];
 	*p = (*p & ~(0xf << shift)) | ((data & 0xf) << shift);
+	wram_fetch_update(address >> 2);
 }
 
 static void gpu_render(UINT32 address, INT32 width)
@@ -1375,11 +1523,14 @@ static void sub_io_write(UINT32 a, UINT16 d, INT32 upper, INT32 lower)
 
 		case 0xff8002: { // 8-bit register, writes go to the low byte
 			UINT8 v = d & 0xff;
+			UINT8 old_layout = (wram_mode << 1) | (wram_mode & wram_select);
 			if (wram_select != (v & 1)) wram_switch_request = 0;
 			wram_select = v & 1;
 			wram_mode = (v >> 2) & 1;
 			wram_priority = (v >> 3) & 3;
 			if (wram_select) wram_switch = 0;
+			if (old_layout != ((wram_mode << 1) | (wram_mode & wram_select))) wram_fetch_rebuild();
+			sub_fetch_map();
 		}
 		return;
 
@@ -1637,6 +1788,7 @@ static void sub_write16(UINT32 a, UINT16 d, INT32 upper, INT32 lower)
 		}
 
 		WordRam[idx] = (w & ~(0xff << ofs)) | (hi << (4 + ofs)) | (lo << ofs);
+		wram_fetch_update(idx);
 		return;
 	}
 
@@ -1872,25 +2024,31 @@ static void main_io_write(UINT32 a, UINT16 d, INT32 upper, INT32 lower)
 static void __fastcall main_cart_write_byte(UINT32, UINT8) { }
 static void __fastcall main_cart_write_word(UINT32, UINT16) { }
 
+// the sub cpu may have changed the word ram owner while catching up
 static UINT8 __fastcall main_io_read_byte(UINT32 a)
 {
 	UINT16 d = main_io_read(a & ~1);
+	main_fetch_map();
 	return (a & 1) ? (d & 0xff) : (d >> 8);
 }
 
 static UINT16 __fastcall main_io_read_word(UINT32 a)
 {
-	return main_io_read(a);
+	UINT16 d = main_io_read(a);
+	main_fetch_map();
+	return d;
 }
 
 static void __fastcall main_io_write_byte(UINT32 a, UINT8 d)
 {
 	main_io_write(a & ~1, (d << 8) | d, !(a & 1), a & 1);
+	main_fetch_map();
 }
 
 static void __fastcall main_io_write_word(UINT32 a, UINT16 d)
 {
 	main_io_write(a, d, 1, 1);
+	main_fetch_map();
 }
 
 // -------------------------------------------------------------------------
@@ -1924,6 +2082,7 @@ static void sub_run_cycles(INT32 cycles)
 {
 	while (cycles > 0) {
 		if (irq_dirty) sub_irq_update();
+		sub_fetch_map();
 
 		INT32 runnable = sub_run && !sub_halt;
 		if (runnable && sub_reset_pending) {
@@ -1964,13 +2123,21 @@ void SegaCDRunSub(INT32 main_cycles)
 	sub_run_cycles(target - SekTotalCycles());
 	SekClose();
 	SekOpen(0);
+	main_fetch_map();
 }
 
 void SegaCDNewFrame()
 {
+	scd_tray_update();
+
 	SekNewFrame();
 
+	SekOpen(0);
+	main_fetch_map();
+	SekClose();
+
 	SekOpen(1);
+	sub_fetch_map();
 	SekIdle(sub_carry);
 	sub_cycles_frame = SekTotalCycles();
 	SekClose();
@@ -2035,10 +2202,41 @@ static INT32 scd_detect_region()
 	return 0;
 }
 
-INT32 SegaCDLoadBios(UINT8 *dest)
+// a sega cd 32x disc checks the 32x id ("MARS" at $a130ec) in its initial program
+// 32x discs: "SEGA 32X" system name in the disc header, or a check of the "MARS" id at $a130ec
+// (absolute address, or cmpi.l #'MARS',$30ec(an) with an = $a10000, followed by a bne: the
+// game stops without the 32x. a beq is a disc that only behaves differently with the 32x,
+// like the Fahrenheit key disc which then asks for the 32x disc)
+INT32 SegaCDDiscNeeds32X()
+{
+	UINT8 sector[2048];
+
+	for (INT32 lba = 0; lba < 64; lba++) {
+		if (CDEmuReadDataSector(lba, sector)) return 0;
+		if (lba == 0) {
+			if (memcmp(sector, "SEGADISCSYSTEM", 14) && memcmp(sector, "SEGABOOTDISC", 12)) return 0;
+			if (memcmp(sector + 0x100, "SEGA 32X", 8) == 0) return 1;
+		}
+
+		for (INT32 i = 0; i < 2048 - 4; i++) {
+			if (memcmp(sector + i, "MARS", 4)) continue;
+			if (i + 7 <= 2048 && sector[i + 4] == 0x30 && sector[i + 5] == 0xec) {
+				if (sector[i + 6] == 0x66) return 1;
+				continue;
+			}
+			for (INT32 j = ((i > 16) ? i - 16 : 0); j < i + 16 && j < 2048 - 4; j++) {
+				if (sector[j] == 0x00 && sector[j + 1] == 0xa1 && sector[j + 2] == 0x30 && sector[j + 3] == 0xec) return 1;
+			}
+		}
+	}
+
+	return 0;
+}
+
+INT32 SegaCDLoadBios(UINT8 *dest, INT32 base, INT32 region)
 {
 	INT32 select = MegadriveDIP[0] & 0x03;
-	INT32 wanted = (select) ? (select - 1) : scd_detect_region();
+	INT32 wanted = (region >= 0) ? region : ((select) ? (select - 1) : scd_detect_region());
 	INT32 loaded = -1;
 
 	for (INT32 n = 0; n < 4 && loaded < 0; n++) {
@@ -2047,10 +2245,10 @@ INT32 SegaCDLoadBios(UINT8 *dest)
 
 		struct BurnRomInfo ri;
 		ri.nLen = 0;
-		BurnDrvGetRomInfo(&ri, idx);
+		BurnDrvGetRomInfo(&ri, base + idx);
 		if (ri.nLen != 0x20000) continue;
 
-		if (BurnLoadRom(dest, idx, 1) == 0) loaded = idx;
+		if (BurnLoadRom(dest, base + idx, 1) == 0) loaded = idx;
 	}
 
 	if (loaded < 0) {
@@ -2137,11 +2335,12 @@ static void bram_format()
 	memcpy(BackupRam + 0x2000 - 0x40, format, 0x40);
 }
 
-INT32 SegaCDInit(UINT8 *bios)
+INT32 SegaCDInit(UINT8 *bios, INT32 mode1)
 {
 	BiosRom = bios;
+	scd_base = mode1 ? 0x400000 : 0;
 
-	INT32 nLen = 0x80000 + 0x40000 + 0x4000 + 0x10000 + 0x2000;
+	INT32 nLen = 0x80000 + 0x40000 + 0x40000 + 0x4000 + 0x10000 + 0x2000;
 	AllMemScd = (UINT8*)BurnMalloc(nLen);
 	if (AllMemScd == NULL) return 1;
 	memset(AllMemScd, 0, nLen);
@@ -2149,26 +2348,33 @@ INT32 SegaCDInit(UINT8 *bios)
 	UINT8 *Next = AllMemScd;
 	PrgRam    = Next; Next += 0x80000;
 	WordRam   = (UINT16*)Next; Next += 0x40000;
+	WramFetch = (UINT16*)Next; Next += 0x40000;
 	CdcRam    = (UINT16*)Next; Next += 0x4000;
 	PcmRam    = Next; Next += 0x10000;
 	BackupRam = Next; Next += 0x2000;
 
 	bram_format();
+	tray_open = tray_timer = 0;
+	tray_request = CDEmuIsTrayOpen();
+	tray_changes = CDEmuGetDiscChanges();
+	CDEmuSetTraySupported(1);
 	toc_build();
 
 	if (!disc_present) {
 		bprintf(PRINT_IMPORTANT, _T("Sega CD: no disc\n"));
 	}
 
-	// main cpu: bios, prg-ram window and word ram in the 0x000000-0x3fffff expansion area
+	// main cpu: bios, prg-ram window and word ram in the expansion area (0x000000-0x3fffff, 0x400000-0x7fffff in mode 1)
 	SekOpen(0);
-	SekMapHandler(5, 0x000000, 0x3fffff, MAP_RAM);
+	SekMapHandler(5, scd_base, scd_base + 0x3fffff, MAP_RAM);
 	for (INT32 i = 0; i < 0x200000; i += 0x40000) {
-		SekMapMemory(BiosRom, i, i + 0x1ffff, MAP_ROM);
+		SekMapMemory(BiosRom, scd_base + i, scd_base + i + 0x1ffff, MAP_ROM);
 	}
-	SekMapHandler(5, 0x000000, 0x0003ff, MAP_READ); // level 4 vector redirection at 0x70
+	if (scd_base == 0) {
+		SekMapHandler(5, 0x000000, 0x0003ff, MAP_READ); // level 4 vector redirection at 0x70
+		SekMapHandler(7, 0x400000, 0x7fffff, MAP_WRITE);
+	}
 	SekMapHandler(6, 0xa12000, 0xa123ff, MAP_RAM);
-	SekMapHandler(7, 0x400000, 0x7fffff, MAP_WRITE);
 
 	SekSetReadByteHandler (5, main_read_byte);
 	SekSetReadWordHandler (5, main_read_word);
@@ -2211,6 +2417,9 @@ void SegaCDReset()
 {
 	scd_power(1);
 
+	wram_fetch_rebuild();
+	main_fetch_state = sub_fetch_state = -1;
+
 	SekOpen(1);
 	SekReset();
 	sub_irq_update();
@@ -2223,6 +2432,7 @@ void SegaCDReset()
 void SegaCDExit()
 {
 	if (cdd.audio_playing) CDEmuStop();
+	CDEmuSetTraySupported(0);
 
 	pcm_stream.exit();
 
@@ -2231,6 +2441,7 @@ void SegaCDExit()
 
 	disc_present = 0;
 	scd_bios_index = 0;
+	scd_base = 0;
 	SegaCDMode = 0;
 }
 
@@ -2270,6 +2481,8 @@ INT32 SegaCDScan(INT32 nAction, INT32 *pnMin)
 		SCAN_VAR(timer_counter);
 		SCAN_VAR(cdc);
 		SCAN_VAR(cdd);
+		SCAN_VAR(tray_open);
+		SCAN_VAR(tray_timer);
 		SCAN_VAR(gpu);
 		SCAN_VAR(pcm_ch);
 		SCAN_VAR(pcm_enable);
@@ -2281,6 +2494,10 @@ INT32 SegaCDScan(INT32 nAction, INT32 *pnMin)
 		if (nAction & ACB_WRITE) {
 			pcm_fifo_read = pcm_fifo_count = 0;
 			irq_dirty = 1;
+			if (tray_open && disc_present) toc_clear();
+			if (!tray_open && !disc_present) toc_build();
+			wram_fetch_rebuild();
+			main_fetch_state = sub_fetch_state = -1; // mapped again at the next frame
 		}
 	}
 

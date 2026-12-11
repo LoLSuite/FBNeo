@@ -12,45 +12,216 @@ int nActiveGame;
 
 static bool bLoading = 0;
 
-#ifdef BUILD_PCE
-static void SetPCECDTitle()
+static void SetCDTitle()
 {
 	TCHAR szText[1024] = _T("");
-	TCHAR* pszTitle = PceCDInfo_Text(DRV_FULLNAME);
+	TCHAR* pszTitle = CDInfo_Text(DRV_FULLNAME);
 	_sntprintf(szText, _countof(szText), _T(APP_TITLE) _T(" v%.20s") _T(SEPERATOR_1) _T("%s") _T(SEPERATOR_1) _T("%s"), szAppBurnVer, BurnDrvGetText(DRV_FULLNAME), pszTitle ? pszTitle : FBALoadStringEx(hAppInst, IDS_UNIDENTIFIED_CD, true));
 	szText[_countof(szText) - 1] = _T('\0');
 	SetWindowText(hScrnWnd, szText);
 }
-#endif
 
-#ifdef BUILD_MEGADRIVE
-static void SetSegaCDTitle()
+// ----------------------------------------------------------------------------
+// disc change (multi-disc games), for every cd system whose driver handles the tray
+
+#define CD_CHANGE_DISC_MAX	32
+
+static TCHAR szCDChangePath[CD_CHANGE_DISC_MAX][MAX_PATH];
+static TCHAR szCDChangeTitle[CD_CHANGE_DISC_MAX][CDLIST_TEXT_SIZE];
+static INT32 nCDChangeCount = 0;
+
+// discs of the group in a folder, returns the number of cd images seen
+static INT32 CDChangeScanDir(const TCHAR* pszDir, const TCHAR* pszGroup)
 {
-	TCHAR szText[1024] = _T("");
-	TCHAR* pszTitle = SegaCDInfo_Text(DRV_FULLNAME);
-	_sntprintf(szText, _countof(szText), _T(APP_TITLE) _T(" v%.20s") _T(SEPERATOR_1) _T("%s") _T(SEPERATOR_1) _T("%s"), szAppBurnVer, BurnDrvGetText(DRV_FULLNAME), pszTitle ? pszTitle : FBALoadStringEx(hAppInst, IDS_UNIDENTIFIED_CD, true));
-	szText[_countof(szText) - 1] = _T('\0');
-	SetWindowText(hScrnWnd, szText);
-}
-#endif
+	static const TCHAR* pszPattern[] = { _T("*.cue"), _T("*.ccd"), _T("*.chd") };
+	INT32 nImages = 0;
 
-#ifdef BUILD_NEOGEO
-static void SetNeoCDTitle(TCHAR* pszTitle)
+	for (INT32 i = 0; i < 3; i++) {
+		TCHAR szFind[MAX_PATH];
+		_sntprintf(szFind, MAX_PATH, _T("%s\\%s"), pszDir, pszPattern[i]);
+		szFind[MAX_PATH - 1] = _T('\0');
+
+		WIN32_FIND_DATA fd;
+		HANDLE hFind = FindFirstFile(szFind, &fd);
+		if (hFind == INVALID_HANDLE_VALUE) {
+			continue;
+		}
+
+		do {
+			if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+				continue;
+			}
+			nImages++;
+			if (nCDChangeCount >= CD_CHANGE_DISC_MAX) {
+				continue;
+			}
+
+			TCHAR szPath[MAX_PATH];
+			TCHAR szGroup[CDLIST_TEXT_SIZE];
+			_sntprintf(szPath, MAX_PATH, _T("%s\\%s"), pszDir, fd.cFileName);
+			szPath[MAX_PATH - 1] = _T('\0');
+
+			if (CDInfo_ImageDiscGroup(szPath, szGroup, CDLIST_TEXT_SIZE, szCDChangeTitle[nCDChangeCount], CDLIST_TEXT_SIZE) && !_tcsicmp(szGroup, pszGroup)) {
+				_tcscpy(szCDChangePath[nCDChangeCount++], szPath);
+			}
+		} while (FindNextFile(hFind, &fd));
+
+		FindClose(hFind);
+	}
+
+	return nImages;
+}
+
+// the folder of the running disc, and its sibling folders when each disc has its own folder (cue/bin sets)
+static void CDChangeFindDiscs(const TCHAR* pszGroup)
 {
-	TCHAR szText[1024] = _T("");
-	_sntprintf(szText, _countof(szText), _T(APP_TITLE) _T(" v%.20s") _T(SEPERATOR_1) _T("%s") _T(SEPERATOR_1) _T("%s"), szAppBurnVer, BurnDrvGetText(DRV_FULLNAME), pszTitle);
-	szText[_countof(szText) - 1] = _T('\0');
-	SetWindowText(hScrnWnd, szText);
+	TCHAR szDir[MAX_PATH];
+
+	nCDChangeCount = 0;
+
+	_tcscpy(szDir, CDEmuImage);
+	for (TCHAR* p = szDir; *p; p++) {
+		if (*p == _T('/')) *p = _T('\\');
+	}
+	TCHAR* pszSep = _tcsrchr(szDir, _T('\\'));
+	if (pszSep == NULL) {
+		_tcscpy(szDir, _T("."));
+	} else {
+		*pszSep = _T('\0');
+	}
+
+	if (CDChangeScanDir(szDir, pszGroup) > 2) {
+		return;
+	}
+
+	TCHAR szParent[MAX_PATH];
+	_tcscpy(szParent, szDir);
+	pszSep = _tcsrchr(szParent, _T('\\'));
+	if (pszSep == NULL) {
+		return;
+	}
+	*pszSep = _T('\0');
+	const TCHAR* pszCurrent = pszSep + 1;
+
+	TCHAR szFind[MAX_PATH];
+	_sntprintf(szFind, MAX_PATH, _T("%s\\*"), szParent);
+	szFind[MAX_PATH - 1] = _T('\0');
+
+	WIN32_FIND_DATA fd;
+	HANDLE hFind = FindFirstFile(szFind, &fd);
+	if (hFind == INVALID_HANDLE_VALUE) {
+		return;
+	}
+
+	do {
+		if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) || !_tcscmp(fd.cFileName, _T(".")) || !_tcscmp(fd.cFileName, _T("..")) || !_tcsicmp(fd.cFileName, pszCurrent)) {
+			continue;
+		}
+
+		TCHAR szSub[MAX_PATH];
+		_sntprintf(szSub, MAX_PATH, _T("%s\\%s"), szParent, fd.cFileName);
+		szSub[MAX_PATH - 1] = _T('\0');
+		CDChangeScanDir(szSub, pszGroup);
+	} while (nCDChangeCount < CD_CHANGE_DISC_MAX && FindNextFile(hFind, &fd));
+
+	FindClose(hFind);
 }
 
-void NeoCDInfo_SetTitle()
+static void CDChangeDisc(const TCHAR* pszPath)
 {
-	if (!IsNeoGeoCD()) return;
-	TCHAR* pszTitle = NeoCDInfo_Text(DRV_FULLNAME);
-	SetNeoCDTitle(pszTitle ? pszTitle : FBALoadStringEx(hAppInst, IDS_UNIDENTIFIED_CD, true));
-}
-#endif
+	if (CDInfo_ChangeDisc(pszPath)) {
+		FBAPopupAddText(PUF_TEXT_DEFAULT, FBALoadStringEx(hAppInst, IDS_CD_CHANGE_ERROR, true), pszPath);
+		FBAPopupDisplay(PUF_TYPE_ERROR);
+		return;
+	}
 
+	ScrnTitle();
+}
+
+static void CDChangeOtherImage()
+{
+	TCHAR szFilter[100] = { 0 };
+	_stprintf(szFilter, _T("%s"), FBALoadStringEx(hAppInst, IDS_CD_SELECT_FILTER, true));
+	static const TCHAR szPattern[] = _T(" (*.cue,*.ccd,*.chd)\0*.cue;*.ccd;*.chd\0");
+	memcpy(szFilter + _tcslen(szFilter), szPattern, sizeof(szPattern));
+	TCHAR szTitle[100] = { 0 };
+	_stprintf(szTitle, _T("%s"), FBALoadStringEx(hAppInst, IDS_CD_SELECT_IMAGE_TITLE, true));
+
+	TCHAR szDir[MAX_PATH];
+	_tcscpy(szDir, CDEmuImage);
+	for (TCHAR* p = szDir; *p; p++) {
+		if (*p == _T('/')) *p = _T('\\');
+	}
+	TCHAR* pszSep = _tcsrchr(szDir, _T('\\'));
+	if (pszSep) {
+		*pszSep = _T('\0');
+	}
+
+	TCHAR szFile[MAX_PATH] = { 0 };
+	memset(&ofn, 0, sizeof(ofn));
+	ofn.lStructSize = sizeof(ofn);
+	ofn.hwndOwner = hScrnWnd;
+	ofn.lpstrFile = szFile;
+	ofn.nMaxFile = MAX_PATH;
+	ofn.lpstrTitle = szTitle;
+	ofn.lpstrFilter = szFilter;
+	ofn.lpstrInitialDir = pszSep ? szDir : NULL;
+	ofn.Flags = OFN_NOCHANGEDIR | OFN_HIDEREADONLY | OFN_FILEMUSTEXIST;
+	ofn.lpstrDefExt = _T("cue");
+
+	if (GetOpenFileName(&ofn)) {
+		CDChangeDisc(szFile);
+	}
+}
+
+// lists the other discs of the game when it has several, any image can be inserted
+static void CDChangeDiscMenu()
+{
+	TCHAR szGroup[CDLIST_TEXT_SIZE] = { 0 };
+	if (CDInfo_DiscGroup()) {
+		_tcsncpy(szGroup, CDInfo_DiscGroup(), CDLIST_TEXT_SIZE - 1);
+		CDChangeFindDiscs(szGroup);
+	} else {
+		nCDChangeCount = 0;
+	}
+
+	if (nCDChangeCount == 0) {
+		CDChangeOtherImage();
+		return;
+	}
+
+	TCHAR szCurrent[MAX_PATH];
+	_tcscpy(szCurrent, CDEmuImage);
+	for (TCHAR* p = szCurrent; *p; p++) {
+		if (*p == _T('/')) *p = _T('\\');
+	}
+
+	HMENU hPopup = CreatePopupMenu();
+	for (INT32 i = 0; i < nCDChangeCount; i++) {
+		TCHAR szItem[CDLIST_TEXT_SIZE + MAX_PATH + 2];
+		const TCHAR* pszFile = _tcsrchr(szCDChangePath[i], _T('\\'));
+		_sntprintf(szItem, _countof(szItem), _T("%s\t%s"), szCDChangeTitle[i], pszFile ? pszFile + 1 : szCDChangePath[i]);
+		szItem[_countof(szItem) - 1] = _T('\0');
+		UINT nFlags = MF_STRING;
+		if (!_tcsicmp(szCDChangePath[i], szCurrent)) {
+			nFlags |= MF_CHECKED | MF_GRAYED;
+		}
+		AppendMenu(hPopup, nFlags, i + 1, szItem);
+	}
+	AppendMenu(hPopup, MF_SEPARATOR, 0, NULL);
+	AppendMenu(hPopup, MF_STRING, CD_CHANGE_DISC_MAX + 1, FBALoadStringEx(hAppInst, IDS_CD_CHANGE_OTHER, true));
+
+	POINT pt;
+	GetCursorPos(&pt);
+	INT32 nSelect = TrackPopupMenu(hPopup, TPM_RETURNCMD | TPM_NONOTIFY | TPM_LEFTALIGN | TPM_TOPALIGN | TPM_RIGHTBUTTON, pt.x, pt.y, 0, hScrnWnd, NULL);
+	DestroyMenu(hPopup);
+
+	if (nSelect >= 1 && nSelect <= nCDChangeCount) {
+		CDChangeDisc(szCDChangePath[nSelect - 1]);
+	} else if (nSelect == CD_CHANGE_DISC_MAX + 1) {
+		CDChangeOtherImage();
+	}
+}
 
 int OnMenuSelect(HWND, HMENU, int, HMENU, UINT);
 int OnInitMenuPopup(HWND, HMENU, UINT, BOOL);
@@ -519,6 +690,8 @@ static int CreateDatfileWindows(int bType)
 	if (bType == DAT_NGP_ONLY) _sntprintf(szConsoleString, 64, _T(", NeoGeo Pocket Games only"));
 	if (bType == DAT_CHANNELF_ONLY) _sntprintf(szConsoleString, 64, _T(", Fairchild Channel F Games only"));
 	if (bType == DAT_ASTROHOME_ONLY) _sntprintf(szConsoleString, 64, _T(", Bally Astrocade Games only"));
+	if (bType == DAT_ATARI2600_ONLY) _sntprintf(szConsoleString, 64, _T(", Atari 2600 Games only"));
+	if (bType == DAT_32X_ONLY) _sntprintf(szConsoleString, 64, _T(", Sega 32X Games only"));
 
 	TCHAR szProgramString[25];
 	_sntprintf(szProgramString, 25, _T("ClrMame Pro XML"));
@@ -654,14 +827,79 @@ INT32 CreateAllDatfilesWindows(bool bSilent, const TCHAR* pszSpecDir)
 	
 	_sntprintf(szFilename, MAX_PATH, _T("%s") _T(APP_TITLE) _T(" v%.20s (%s%s).dat"), buffer, szAppBurnVer, szProgramString, _T(", Bally Astrocade Games only"));
 	create_datfile(szFilename, DAT_ASTROHOME_ONLY);
+	_sntprintf(szFilename, MAX_PATH, _T("%s") _T(APP_TITLE) _T(" v%.20s (%s%s).dat"), buffer, szAppBurnVer, szProgramString, _T(", Atari 2600 Games only"));
+	create_datfile(szFilename, DAT_ATARI2600_ONLY);
+
+	_sntprintf(szFilename, MAX_PATH, _T("%s") _T(APP_TITLE) _T(" v%.20s (%s%s).dat"), buffer, szAppBurnVer, szProgramString, _T(", Sega 32X Games only"));
+	create_datfile(szFilename, DAT_32X_ONLY);
 
 
 	return nRet;
 }
 
+// MAME artwork in auto-size mode (nBurnArtworkScale < 0) is rendered at the size
+// of the window / fullscreen, so the blitter shows it 1:1 and it stays crisp.
+static bool bInSizeMove = false;
+static int nArtTargetW = 0, nArtTargetH = 0;
+
+static bool ScrnGetArtworkTarget(int *pw, int *ph)
+{
+	if (!bDrvOkay || nBurnArtworkScale >= 0 || !BurnArtworkActive() || hScrnWnd == NULL) {
+		return false;
+	}
+
+	int w, h;
+	if (nVidFullscreen) {
+		MONITORINFO mi;
+		memset(&mi, 0, sizeof(mi));
+		mi.cbSize = sizeof(mi);
+		GetMonitorInfo(MonitorFromWindow(hScrnWnd, MONITOR_DEFAULTTOPRIMARY), &mi);
+		w = mi.rcMonitor.right - mi.rcMonitor.left;
+		h = mi.rcMonitor.bottom - mi.rcMonitor.top;
+	} else {
+		RECT rect;
+		if (IsIconic(hScrnWnd) || !GetClientRect(hScrnWnd, &rect)) {
+			return false;
+		}
+		w = rect.right - rect.left;
+		h = rect.bottom - rect.top - nMenuHeight;
+	}
+
+	if ((BurnDrvGetFlags() & BDF_ORIENTATION_VERTICAL) && (nVidRotationAdjust & 1)) {
+		int t = w; w = h; h = t;	// shown sideways
+	}
+
+	if (w < 16 || h < 16) {
+		return false;
+	}
+
+	*pw = w;
+	*ph = h;
+	return true;
+}
+
+// called by VidInit() before the blitter is initialised
+void ScrnSetArtworkTarget()
+{
+	int w, h;
+	if (ScrnGetArtworkTarget(&w, &h)) {
+		nArtTargetW = w;
+		nArtTargetH = h;
+		BurnArtworkSetTargetSize(w, h);
+	}
+}
+
 // Returns true if a VidInit is needed when the window is resized
 static bool VidInitNeeded()
 {
+	// artwork in auto-size mode: re-render at the new size (but not while dragging)
+	if (!bInSizeMove) {
+		int w, h;
+		if (ScrnGetArtworkTarget(&w, &h) && (w != nArtTargetW || h != nArtTargetH)) {
+			return true;
+		}
+	}
+
 	// D3D blitter needs to re-initialise only when auto-size RGB effects are enabled
 	if (nVidSelect == 1 && (nVidBlitterOpt[nVidSelect] & 0x00030000) == 0x00030000) {
 		return true;
@@ -834,8 +1072,6 @@ static LRESULT CALLBACK ScrnProc(HWND hWnd, UINT Msg, WPARAM wParam, LPARAM lPar
 				}
 				default:
 				{
-					COLORREF clr;
-
 					HBRUSH hbr = CreateSolidBrush(uiTextFontColor);
 
 					FillRect(pdis->hDC, &pdis->rcItem, hbr);
@@ -1071,15 +1307,6 @@ void PausedRedraw(void)
 	}
 }
 
-static INT32 ScrnHasBezel()
-{
-	if (!nVidFullscreen && hBezelBitmap != NULL) {
-		return 1;
-	}
-
-	return 0;
-}
-
 struct t_hw_Struct {
 	char system[80];
 	UINT32 hw[8];
@@ -1104,6 +1331,8 @@ static t_hw_Struct scrn_gamehw_cfg[] = {
 	{ "ngpc",		{ HARDWARE_SNK_NGP | 0x10000, 0 } },
 	{ "channelf",	{ HARDWARE_CHANNELF, 0 } },
 	{ "astrocade",	{ HARDWARE_ASTROHOME, 0 } },
+	{ "atari2600",	{ HARDWARE_ATARI2600, 0 } },
+	{ "32x",		{ HARDWARE_SEGA_32X, 0 } },
 	{ "cps1",		{ HARDWARE_CAPCOM_CPS1, HARDWARE_CAPCOM_CPS1_QSOUND, HARDWARE_CAPCOM_CPS1_GENERIC, HARDWARE_CAPCOM_CPSCHANGER, 0 } },
 	{ "cps2",		{ HARDWARE_CAPCOM_CPS2, 0 } },
 	{ "cps3",		{ HARDWARE_CAPCOM_CPS3, 0 } },
@@ -1371,6 +1600,27 @@ static void QuitGame()
 	}
 }
 
+// cd systems are flagged as boardROM (bios), they are still launched (with a disc)
+bool BurnerDrvIsCDSystem()
+{
+	const UINT32 nHardware = BurnDrvGetHardwareCode() & HARDWARE_PUBLIC_MASK;
+	return (nHardware == HARDWARE_SNK_NEOCD || nHardware == HARDWARE_PCENGINE_PCE_CD || nHardware == HARDWARE_SEGA_MEGACD);
+}
+
+static INT32 CDSystemGetDrvIndex(const TCHAR* pszDrvName)
+{
+	const UINT32 nOldDrvActive = nBurnDrvActive;
+	INT32 nDrvIdx = BurnDrvGetIndex(_TtoA(pszDrvName));
+
+	if (nDrvIdx >= 0) {
+		nBurnDrvActive = nDrvIdx;
+		if (!BurnerDrvIsCDSystem()) nDrvIdx = -1;
+	}
+
+	nBurnDrvActive = nOldDrvActive;
+	return nDrvIdx;
+}
+
 // Compact driver loading module
 int BurnerLoadDriver(TCHAR *pszDriverName)
 {
@@ -1382,7 +1632,7 @@ int BurnerLoadDriver(TCHAR *pszDriverName)
 		_tcscpy(szBackup, szRomdataName);
 		RomDataExit();
 	}
-	if (bFinder = FindZipNameFromDats(szAppRomdataPath, _TtoA(pszDriverName), szRDDatBackup)) {
+	if ((bFinder = FindZipNameFromDats(szAppRomdataPath, _TtoA(pszDriverName), szRDDatBackup))) {
 		if ((nDrvIdx = RomDataCheck(szRDDatBackup)) >= 0) {
 			bRDMode = true;
 		}
@@ -1390,6 +1640,8 @@ int BurnerLoadDriver(TCHAR *pszDriverName)
 	if (!bFinder || !bRDMode) {
 		nDrvIdx = RomdataGetDrvIndex(pszDriverName);
 	}
+	if (nDrvIdx < 0)
+		nDrvIdx = CDSystemGetDrvIndex(pszDriverName);
 	if (nDrvIdx < 0)
 		return -1;
 
@@ -1630,7 +1882,7 @@ INT32 BurnerQuickLoad(const INT32 nMode, const TCHAR* pszSelect)
 					return -1;
 			}
 
-			nDrvIdx = RomdataGetDrvIndex(pszDrvName);
+			nDrvIdx = CDSystemGetDrvIndex(pszDrvName);
 			break;
 		}
 
@@ -1939,11 +2191,19 @@ static void OnCommand(HWND /*hDlg*/, int id, HWND /*hwndCtl*/, UINT codeNotify)
 			break;
 		}
 
+		case MENU_CD_CHANGE_DISC:
+			if (bDrvOkay && CDEmuIsTraySupported() && !is_netgame_or_recording()) {
+				AudBlankSound();
+				CDChangeDiscMenu();
+			}
+			break;
+
 		case MENU_CDIMAGE: {
 			nCDEmuSelect = 0;
 			TCHAR szFilter[100] = { 0 };
 			_stprintf(szFilter, _T("%s"), FBALoadStringEx(hAppInst, IDS_CD_SELECT_FILTER, true));
-			memcpy(szFilter + _tcslen(szFilter), _T(" (*.cue,*.chd)\0*.cue;*.chd\0\0"), 39 * sizeof(TCHAR));
+			static const TCHAR szPattern[] = _T(" (*.cue,*.chd)\0*.cue;*.chd\0");
+			memcpy(szFilter + _tcslen(szFilter), szPattern, sizeof(szPattern));
 			TCHAR szTitle[100] = { 0 };
 			_stprintf(szTitle, _T("%s"), FBALoadStringEx(hAppInst, IDS_CD_SELECT_IMAGE_TITLE, true));
 			if (UseDialogs() && !bDrvOkay) {
@@ -2169,8 +2429,57 @@ static void OnCommand(HWND /*hDlg*/, int id, HWND /*hwndCtl*/, UINT codeNotify)
 			}
 			break;
 
+		case MENU_ARTWORK_RESET:
+			if (bDrvOkay && BurnArtworkResetSettings()) {
+				POST_INITIALISE_MESSAGE;
+			}
+			break;
+
+		case MENU_ARTWORK_ENABLE:
+			if (bDrvOkay) {
+				if (BurnArtworkSetEnable(!bBurnArtworkEnable)) {
+					POST_INITIALISE_MESSAGE;
+				}
+			} else {
+				bBurnArtworkEnable = !bBurnArtworkEnable;
+			}
+			break;
+
 		// PGM2 per-slot card operations (IDs 10040..10055)
 		default:
+			// Artwork views / parts (the artwork's size can change: re-initialise like a window size change)
+			if (id >= MENU_ARTWORK_VIEW && id < MENU_ARTWORK_VIEW + 32) {
+				if (bDrvOkay && BurnArtworkSetView(id - MENU_ARTWORK_VIEW)) {
+					POST_INITIALISE_MESSAGE;
+				}
+				break;
+			}
+			if (id >= MENU_ARTWORK_TOGGLE && id < MENU_ARTWORK_TOGGLE + 32) {
+				int n = id - MENU_ARTWORK_TOGGLE;
+				if (bDrvOkay && BurnArtworkSetToggle(n, !BurnArtworkGetToggle(n))) {
+					POST_INITIALISE_MESSAGE;
+				}
+				break;
+			}
+			// Artwork defaults / size: global settings, redo the running game's artwork with them
+			if ((id >= MENU_ARTWORK_DEF && id < MENU_ARTWORK_DEF + 5) || (id >= MENU_ARTWORK_DEFVIEW && id < MENU_ARTWORK_DEFVIEW + 8) ||
+				(id >= MENU_ARTWORK_SCALE && id < MENU_ARTWORK_SCALE + 6) || (id >= MENU_ARTWORK_MAXH && id < MENU_ARTWORK_MAXH + 5)) {
+				if (id >= MENU_ARTWORK_DEF && id < MENU_ARTWORK_DEF + 5) {
+					nBurnArtworkDefaults ^= 1 << (id - MENU_ARTWORK_DEF);
+				} else if (id >= MENU_ARTWORK_DEFVIEW && id < MENU_ARTWORK_DEFVIEW + 8) {
+					nBurnArtworkView = id - MENU_ARTWORK_DEFVIEW;
+				} else if (id >= MENU_ARTWORK_SCALE && id < MENU_ARTWORK_SCALE + 6) {
+					int n = id - MENU_ARTWORK_SCALE;
+					nBurnArtworkScale = (n == 0) ? -1 : ((n == 5) ? 0 : n);
+				} else {
+					const int nHeights[5] = { 720, 1080, 1440, 2160, 4320 };
+					nBurnArtworkMaxHeight = nHeights[id - MENU_ARTWORK_MAXH];
+				}
+				if (bDrvOkay && BurnArtworkRefresh()) {
+					POST_INITIALISE_MESSAGE;
+				}
+				break;
+			}
 #ifdef BUILD_PGM2
 			if (id >= MENU_MEMCARD_PGM2_BASE && id < MENU_MEMCARD_PGM2_BASE + 16) {
 				int slot = (id - MENU_MEMCARD_PGM2_BASE) / 4;
@@ -2664,7 +2973,6 @@ static void OnCommand(HWND /*hDlg*/, int id, HWND /*hwndCtl*/, UINT codeNotify)
 					_tcsncat(szDir, _T("\\support\\shaders"), MAX_PATH - 1 - _tcslen(szDir));
 				}
 
-				OPENFILENAME ofn;
 				memset(&ofn, 0, sizeof(ofn));
 				ofn.lStructSize = sizeof(ofn);
 				ofn.hwndOwner = hScrnWnd;
@@ -3101,6 +3409,10 @@ static void OnCommand(HWND /*hDlg*/, int id, HWND /*hwndCtl*/, UINT codeNotify)
 			VidPaint(2);
 			break;
 
+		case MENU_SHOWFRAMETIME:
+			bShowFrameTime = !bShowFrameTime;
+			break;
+
 		case MENU_MODELESS:
 			bModelessMenu = !bModelessMenu;
 			POST_INITIALISE_MESSAGE;
@@ -3326,6 +3638,10 @@ static void OnCommand(HWND /*hDlg*/, int id, HWND /*hwndCtl*/, UINT codeNotify)
 		case MENU_INPUT_AUTOFIRE_RATE_5: nAutoFireRate =  4; break;
 		case MENU_INPUT_AUTOFIRE_RATE_6: nAutoFireRate =  2; break;
 
+		case MENU_INPUT_KEYBOARD_GRAB:
+			RunSetKeyboardGrab(!bKeyboardGrab);
+			break;
+
 		case MENU_INPUT_REWIND_ENABLED:
 			bRewindEnabled = !bRewindEnabled;
 			StateRewindReInit();
@@ -3525,6 +3841,18 @@ static void OnCommand(HWND /*hDlg*/, int id, HWND /*hwndCtl*/, UINT codeNotify)
 		case MENU_CLRMAME_PRO_XML_ASTROHOME_ONLY:
 			if (UseDialogs()) {
 				CreateDatfileWindows(DAT_ASTROHOME_ONLY);
+			}
+			break;
+
+		case MENU_CLRMAME_PRO_XML_ATARI2600_ONLY:
+			if (UseDialogs()) {
+				CreateDatfileWindows(DAT_ATARI2600_ONLY);
+			}
+			break;
+
+		case MENU_CLRMAME_PRO_XML_32X_ONLY:
+			if (UseDialogs()) {
+				CreateDatfileWindows(DAT_32X_ONLY);
 			}
 			break;
 
@@ -4423,6 +4751,8 @@ static void OnEnterSizeMove(HWND)
 
 	AudBlankSound();
 
+	bInSizeMove = true;
+
 	GetClientRect(hScrnWnd, &rect);
 	nPrevWidth = rect.right;
 	nPrevHeight = rect.bottom;
@@ -4431,6 +4761,8 @@ static void OnEnterSizeMove(HWND)
 static void OnExitSizeMove(HWND)
 {
 	RECT rect;
+
+	bInSizeMove = false;
 
 	GetClientRect(hScrnWnd, &rect);
 	if (rect.right != nPrevWidth || rect.bottom != nPrevHeight) {
@@ -4526,9 +4858,11 @@ int ScrnSize()
 		if ((BurnDrvGetFlags() & BDF_ORIENTATION_VERTICAL) && (nVidRotationAdjust & 1)) {
 			BurnDrvGetVisibleSize(&nBmapHeight, &nBmapWidth);
 			BurnDrvGetAspect(&nGameAspectY, &nGameAspectX);
+			BurnArtworkGetBaseSize(&nBmapHeight, &nBmapWidth);	// artwork: size the window from the 1x artwork, not the window
 		} else {
 			BurnDrvGetVisibleSize(&nBmapWidth, &nBmapHeight);
 			BurnDrvGetAspect(&nGameAspectX, &nGameAspectY);
+			BurnArtworkGetBaseSize(&nBmapWidth, &nBmapHeight);
 		}
 
 		if (nBmapWidth <= 0 || nBmapHeight <= 0) {
@@ -4550,10 +4884,14 @@ int ScrnSize()
 	} else {
 		if (nWindowSize) {
 			nMaxSize = nWindowSize;
-			if (bDrvOkay && nWindowSize > 1 && nBmapWidth >= 400 && nBmapHeight >= 400) {
-				// For Popeye, Hole Land and Syvalion, MCR..etc. when running Windowed: Double Size
-				bprintf(PRINT_NORMAL, _T("  * Game is double-sized to begin with.\n"));
-				nMaxSize--;
+			if (BurnArtworkActive() == false) {
+				// AKA the hires-hack - keeps hires games relatively the same
+				// size as average games (256x224, .. etc)
+				if (bDrvOkay && nWindowSize > 1 && nBmapWidth >= 400 && nBmapHeight >= 400) {
+					// For Popeye, Hole Land and Syvalion, MCR..etc. when running Windowed: Double Size
+					bprintf(PRINT_NORMAL, _T("  * Game is double-sized to begin with.\n"));
+					nMaxSize--;
+				}
 			}
 		} else {
 			if (nBmapWidth < nBmapHeight) {
@@ -4733,23 +5071,10 @@ int ScrnTitle()
 			pszPosition += _stprintf(pszPosition, _T(SEPERATOR_2) _T("%s"), pszName);
 		}
 
-		if (IsNeoGeoCD()) {
-			NeoCDInfo_SetTitle();
+		if (IsCDGame()) {
+			SetCDTitle();
 			return 0;
 		}
-#ifdef BUILD_PCE
-		if ((BurnDrvGetHardwareCode() & HARDWARE_PUBLIC_MASK) == HARDWARE_PCENGINE_PCE_CD) {
-			SetPCECDTitle();
-			return 0;
-		}
-#endif
-#ifdef BUILD_MEGADRIVE
-		if ((BurnDrvGetHardwareCode() & HARDWARE_PUBLIC_MASK) == HARDWARE_SEGA_MEGACD) {
-			SetSegaCDTitle();
-			return 0;
-		}
-#endif
-
 	} else {
 		_stprintf(szText, _T(APP_TITLE) _T( " v%.20s") _T(SEPERATOR_1) _T("[%s]"), szAppBurnVer, FBALoadStringEx(hAppInst, IDS_SCRN_NOGAME, true));
 	}
@@ -4768,7 +5093,6 @@ int ScrnInit()
 	RECT rect;
 	int nWindowStyles, nWindowExStyles;
 
-	ScrnExitLua();
 	ScrnExit();
 
 	if (ScrnRegister() != 0) {

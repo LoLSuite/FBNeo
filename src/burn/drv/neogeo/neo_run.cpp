@@ -74,6 +74,7 @@
 #include "burn_ym2610.h"
 #include "bitswap.h"
 #include "neocdlist.h"
+#include "burn_ost.h"
 
 // #undef USE_SPEEDHACKS
 static INT32 NEO_RASTER_IRQ_TWEAK = 0; // spinmast prefers offset of 3 here.
@@ -1505,6 +1506,8 @@ INT32 NeoScan(INT32 nAction, INT32* pnMin)
 		BurnYM2610Scan(nAction, pnMin);
 		ZetClose();
 
+		BurnOstScan(nAction, pnMin);
+
 		if (nNeoSystemType & NEO_SYS_MVS) {
 			uPD4990AScan(nAction, pnMin);
 		}
@@ -1895,13 +1898,8 @@ static inline void NeoCDIRQUpdate(UINT8 byteValue)
 	}
 }
 
-static inline void SendSoundCommand(const UINT8 nCommand)
+static inline void SendSoundCommandZ80(const UINT8 nCommand)
 {
-	if (ZetGetActive() == -1) return;
-//	bprintf(PRINT_NORMAL, _T("  - Sound command sent (0x%02X).\n"), nCommand);
-
-	neogeoSynchroniseZ80(0);
-
 	nSoundStatus &= ~1;
 	nSoundLatch = nCommand;
 
@@ -1909,6 +1907,34 @@ static inline void SendSoundCommand(const UINT8 nCommand)
 		ZetSetIRQLine(0x20, CPU_IRQSTATUS_ACK);
 		ZetSetIRQLine(0x20, CPU_IRQSTATUS_NONE);
 	}
+}
+
+// OST packs (burn/snd/burn_ost.cpp): "then=native" / "then=<code>", sent from BurnOstFrame()
+static void NeoOstSend(UINT32 nCode)
+{
+	if (ZetGetActive() == -1) return;
+
+	SendSoundCommandZ80(nCode & 0xff);
+}
+
+static inline void SendSoundCommand(UINT8 nCommand)
+{
+	if (ZetGetActive() == -1) return;
+//	bprintf(PRINT_NORMAL, _T("  - Sound command sent (0x%02X).\n"), nCommand);
+
+	neogeoSynchroniseZ80(0);
+
+	if (BurnOstActive()) {
+		INT32 nOst = BurnOstCommand(nCommand);
+		if (nOst == OST_DROP) {
+			// nothing for the Z80, but the 68k may wait for the command to be taken
+			nSoundStatus |= 1;
+			return;
+		}
+		nCommand = nOst & 0xff;
+	}
+
+	SendSoundCommandZ80(nCommand);
 
 	// notes: if sound timing changes, check these sensitive games:
 	// nam1975: voice dies after coin up
@@ -3945,6 +3971,8 @@ static INT32 neogeoReset()
 	BurnYM2610Reset();
 	ZetClose();
 
+	BurnOstReset();
+
 #if defined EMULATE_WATCHDOG
 	nNeoWatchdog = 0;
 #endif
@@ -3971,6 +3999,32 @@ static void SwitchToMusashi()
 	}
 }
 #endif
+
+static void NeoInitZoomROM()
+{
+#define BITREV8(x) ((UINT8)( \
+	(((UINT8)(x) & 0x01) << 7) | \
+	(((UINT8)(x) & 0x02) << 5) | \
+	(((UINT8)(x) & 0x04) << 3) | \
+	(((UINT8)(x) & 0x08) << 1) | \
+	(((UINT8)(x) & 0x10) >> 1) | \
+	(((UINT8)(x) & 0x20) >> 3) | \
+	(((UINT8)(x) & 0x40) >> 5) | \
+	(((UINT8)(x) & 0x80) >> 7)   \
+))
+
+	memset(NeoZoomROM, 0xff, 0x20000);
+
+	for (INT32 r = 0; r < 0x100; r++) {
+		INT32 c = 0;
+		for (INT32 v = 0; v < 0x100; v++)
+			if ((BITREV8(v) ^ 0x11) <= r) NeoZoomROM[r * 0x100 + c++] = v;
+	}
+
+	memcpy(NeoZoomROM + 0x10000, NeoZoomROM, 0x10000);
+
+#undef BITREV8
+}
 
 static INT32 NeoInitCommon()
 {
@@ -4238,6 +4292,11 @@ static INT32 NeoInitCommon()
 
 	BurnTimerAttachZet(nZ80Clockspeed);
 
+	if (!IsNeoGeoCD()) {
+		// OST packs (support/ost/<set>.ost), every write to 0x320000 is a command
+		BurnOstInit(BurnDrvGetTextA(DRV_NAME), BurnDrvGetTextA(DRV_PARENT), OST_MAILBOX, NeoOstSend);
+	}
+
 	if ((BurnDrvGetHardwareCode() & HARDWARE_PUBLIC_MASK) == HARDWARE_SNK_MVS) {
 		for (nNeoActiveSlot = 0; nNeoActiveSlot < MAX_SLOT; nNeoActiveSlot++) {
 			if (nBurnDrvSelect[nNeoActiveSlot] < nBurnDrvCount) {
@@ -4278,6 +4337,8 @@ static INT32 NeoInitCommon()
 		bMemoryCardInserted = false;
 		bMemoryCardWritable = false;
 	}
+
+	NeoInitZoomROM();
 
 	nNeoActiveSlot = 0;
 	neogeoReset();							// Reset machine
@@ -4395,7 +4456,6 @@ INT32 NeoInit()
 	if ((BurnDrvGetHardwareCode() & HARDWARE_PUBLIC_MASK) == HARDWARE_SNK_MVS) {
 		BurnLoadRom(NeoZ80BIOS,		0x00000 + 37, 1);
 		BurnLoadRom(NeoTextROMBIOS,	0x00000 + 38, 1);
-		BurnLoadRom(NeoZoomROM,		0x00000 + 39, 1);
 	} else {
 
 		// Still load the Z80 BIOS & text layer data for AES systems, since it might be switched to MVS later
@@ -4403,11 +4463,9 @@ INT32 NeoInit()
 		if (nNeoSystemType & NEO_SYS_PCB) {
 			bZ80BIOS = false;
 			BurnLoadRom(NeoTextROMBIOS,	0x00080 + 38, 1);
-			BurnLoadRom(NeoZoomROM,		0x00080 + 39, 1);
 		} else {
 			BurnLoadRom(NeoZ80BIOS,		0x00080 + 37, 1);
 			BurnLoadRom(NeoTextROMBIOS,	0x00080 + 38, 1);
-			BurnLoadRom(NeoZoomROM,		0x00080 + 39, 1);
 		}
 	}
 	BurnUpdateProgress(0.0, _T("Preprocessing text layer graphics...")/*, BST_PROCESS_TXT*/, 0);
@@ -4455,7 +4513,6 @@ INT32 NeoCDInit()
 	Neo68KFix[0] = Neo68KROM[0];
 
 	NeoLoad68KBIOS(0 + (NeoCDBios & 3));
-	BurnLoadRom(NeoZoomROM,	5, 1);
 
 	// Create copy of 68K with BIOS vector table
 	memcpy(NeoVectorActive + 0x00, Neo68KBIOS, 0x0100);
@@ -4504,6 +4561,7 @@ INT32 NeoExit()
 
 	NeoExitPalette();
 
+	BurnOstExit();
 	BurnYM2610Exit();
 
 	ZetExit();									// Deallocate Z80
@@ -5178,8 +5236,10 @@ INT32 NeoFrame()
 
 	nCycles68KSync = SekTotalCycles();
 	BurnTimerEndFrame(nCyclesTotal[1]);
+	BurnOstFrame();
 	if (pBurnSoundOut) {
 		BurnYM2610Update(pBurnSoundOut, nBurnSoundLen);
+		BurnOstRender(pBurnSoundOut, nBurnSoundLen);
 	}
 
 	// Update the uPD4990 until the end of the frame

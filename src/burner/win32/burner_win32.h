@@ -256,9 +256,12 @@ extern bool bBurnGunDrawReticles;
 extern int bRunPause;
 extern int bAltPause;
 extern int bAlwaysDrawFrames;
+extern bool bShowFrameTime;
 extern int nSlowMo;
 //extern INT32 bRunAhead;  // in burn.h! (partially platform agnostic feature)
 extern int kNetGame;
+extern bool bKeyboardGrab;						// keyboard belongs to the game: emulator hotkeys / menu keys are off
+void RunSetKeyboardGrab(bool bGrab);
 extern int k_player_id;
 extern int k_numplayers;
 extern int k_bLoadNetgame;
@@ -289,11 +292,13 @@ extern int nSavestateSlot;
 int ScrnInit();
 int ScrnExit();
 int ScrnSize();
+void ScrnSetArtworkTarget();
 int ScrnTitle();
 void SetPauseMode(bool bPause);
 int ActivateChat();
 void DeActivateChat();
 int BurnerLoadDriver(TCHAR *pszDriverName);
+bool BurnerDrvIsCDSystem();
 int StartFromReset(TCHAR *szDriverName, bool bLoadSram);
 void PausedRedraw(void);
 INT32 is_netgame_or_recording();
@@ -357,6 +362,9 @@ bool unzip_unzip_context(zip_t **zip_context, char *szFn, void **buf, size_t *bu
 bool unzip_exists_context(zip_t **zip_context, char *szFn);
 
 extern UINT64 nLoadMenuShowX;
+extern UINT64 nLoadMenuHwButton[4];
+extern TCHAR szLoadMenuHwButtonName[4][MAX_PATH];
+extern INT32 nLoadMenuHwActiveBtn;
 extern int nLoadMenuShowY;
 extern int nLoadMenuExpand;
 extern int nLoadMenuBoardTypeFilter;
@@ -537,11 +545,13 @@ enum {
 	HOTKEY_ACT_LUA_STOP,
 	HOTKEY_ACT_LUA_BROWSE,
 	HOTKEY_ACT_NETPLAY_CHAT,
+	HOTKEY_ACT_KEYBOARD_GRAB,			// toggle, works while the keyboard is grabbed
 };
 UINT32 HotkeyGetModifiers(const MSG* pMsg);
 INT32 HotkeyFindAction(UINT nVK, UINT32 nMods);
 bool HotkeyActionUsesKey(INT32 nAction, UINT nVK);
 void HotkeyToString(UINT16 nKey, TCHAR* szString, INT32 nLen);
+UINT16 HotkeyGetActionKey(INT32 nAction);
 void HotkeysApply();						// (re)builds the accelerator table and updates the menu labels
 void HotkeysUpdateMenu();
 void HotkeysConfigLoadLine(TCHAR* szLine);

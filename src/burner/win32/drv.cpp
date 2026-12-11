@@ -27,6 +27,8 @@ TCHAR szAppRomPaths[DIRS_MAX][MAX_PATH] = {
 	{ _T("roms/channelf/")	},
 	{ _T("roms/astrocade/")	},
 	{ _T("roms/romdata/")	},
+	{ _T("roms/atari2600/")	},
+	{ _T("roms/32x/")		},
 	{ _T("")				}
 };
 
@@ -318,6 +320,7 @@ int DrvInitCallback()
 int DrvExit()
 {
 	if (bDrvOkay) {
+		ScrnExitLua();					// Stop Lua script & close console
 		NeoCDZRateChangeback();
 		StopReplay();
 		VidExit();

@@ -56,6 +56,20 @@ static inline INT32 thready_cpu_count()
 #endif
 }
 
+// atomically adds v to *p, returns the previous value: lets threads share out work
+static inline INT32 thready_fetch_add(volatile INT32 *p, INT32 v)
+{
+#if (THREADY == THREADY_WINDOWS) || (THREADY == THREADY_WINDOWSVC)
+	return (INT32)InterlockedExchangeAdd((volatile LONG*)p, (LONG)v);
+#elif (THREADY == THREADY_PTHREAD) || (THREADY == THREADY_PTHREADAPL)
+	return __sync_fetch_and_add(p, v);
+#else
+	INT32 r = *p;
+	*p += v;
+	return r;
+#endif
+}
+
 #if (THREADY == THREADY_WINDOWS)
 static long unsigned int __stdcall ThreadyProc(void*);
 
@@ -134,6 +148,10 @@ struct threadystruct
 		ok_to_thread = value;
 	}
 
+	// notify() really runs the callback on the thread (else it runs it straight away)
+	INT32 is_threaded() {
+		return thready_ok && ok_to_thread && startup_frame <= 0;
+	}
 	void notify() {
 		if (startup_frame > 0) {
 			// run in synchronous mode for startup_frame frames
@@ -342,6 +360,11 @@ public:
 	}
 
 	// Notify the worker thread to execute the callback
+	// notify() really runs the callback on the thread (else it runs it straight away)
+	INT32 is_threaded() {
+		return thready_ok.load(std::memory_order_acquire) && ok_to_thread.load(std::memory_order_acquire) && our_event && startup_frame <= 0;
+	}
+
 	void notify() {
 		if (startup_frame > 0) {
 			startup_frame--;
@@ -492,6 +515,10 @@ struct threadystruct
 		ok_to_thread = value;
 	}
 
+	// notify() really runs the callback on the thread (else it runs it straight away)
+	INT32 is_threaded() {
+		return thready_ok && ok_to_thread && startup_frame <= 0;
+	}
 	void notify() {
 		if (startup_frame > 0) {
 			// run in synchronous mode for startup_frame frames
@@ -620,6 +647,10 @@ struct threadystruct
 		ok_to_thread = value;
 	}
 
+	// notify() really runs the callback on the thread (else it runs it straight away)
+	INT32 is_threaded() {
+		return thready_ok && ok_to_thread && startup_frame <= 0;
+	}
 	void notify() {
 		if (startup_frame > 0) {
 			// run in synchronous mode for startup_frame frames
@@ -695,6 +726,9 @@ struct threadystruct
 			bprintf(0, _T("Thready: we can't thread on this platform yet.\n"));
 	}
 
+	INT32 is_threaded() {
+		return 0;
+	}
 	void notify() {
 		// fallback to single-threaded mode
 		our_callback();

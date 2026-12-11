@@ -17,11 +17,7 @@
 #define MAKE_STRING(s) MAKE_STRING_2(s)
 
 #define BZIP_MAX (20)								// Maximum zip files to search through
-#if defined (BUILD_QT)
- #define DIRS_MAX (4)								// Maximum number of directories to search
-#else
- #define DIRS_MAX (21)								// Maximum number of directories to search
-#endif
+#define DIRS_MAX (23)								// Maximum number of directories to search
 
 #include "title.h"
 #include "burn.h"
@@ -235,6 +231,8 @@ void ComputeGammaLUT();
 #define DAT_CHANNELF_ONLY		16
 #define DAT_ASTROHOME_ONLY		17
 #define DAT_GBA_ONLY			18
+#define DAT_ATARI2600_ONLY		19
+#define DAT_32X_ONLY			20
 
 INT32 write_datfile(INT32 bType, FILE* fDat);
 INT32 create_datfile(TCHAR* szFilename, INT32 bType);

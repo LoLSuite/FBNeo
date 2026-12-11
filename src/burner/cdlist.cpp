@@ -10,6 +10,11 @@
 
 static NGCDGAME* pNeoGame;
 
+// nvram name kept across disc changes, the backup memory belongs to the session
+static TCHAR szCDInfoNVRAMKeep[CDLIST_TEXT_SIZE + 8];
+static INT32 nCDInfoNVRAMKeepType = 0;
+static INT32 bCDInfoChangingDisc = 0;
+
 static void CopyText(TCHAR* pszDest, UINT32 nDest, const TCHAR* pszSource)
 {
 	if (!pszDest || !nDest)
@@ -48,6 +53,70 @@ static INT32 FindTextI(const TCHAR* pszText, const TCHAR* pszNeedle)
 			return 1;
 	}
 	return 0;
+}
+
+// file name part of a path (either separator)
+static const TCHAR* PathBaseName(const TCHAR* pszPath)
+{
+	if (!pszPath)
+		return _T("");
+
+	const TCHAR* pszBase = pszPath;
+	for (const TCHAR* p = pszPath; *p; p++)
+		if (*p == _T('\\') || *p == _T('/'))
+			pszBase = p + 1;
+	return pszBase;
+}
+
+// title of an image that isn't in a game database: the image file name without its extension,
+// or the folder name when the image is called "disc", "track" or "image"
+static void TitleFromPath(TCHAR* pszTitle, UINT32 nTitle, const TCHAR* pszPath)
+{
+	TCHAR szPath[MAX_PATH];
+	CopyText(szPath, MAX_PATH, pszPath);
+	for (TCHAR* p = szPath; *p; p++)
+		if (*p == _T('/'))
+			*p = _T('\\');
+
+	TCHAR* pszBase = _tcsrchr(szPath, _T('\\'));
+	pszBase = pszBase ? pszBase + 1 : szPath;
+	TCHAR* pszDot = _tcsrchr(pszBase, _T('.'));
+	if (pszDot)
+		*pszDot = 0;
+
+	if (!_tcsicmp(pszBase, _T("disc")) || !_tcsicmp(pszBase, _T("track")) || !_tcsicmp(pszBase, _T("image"))) {
+		if (pszBase > szPath) {
+			pszBase[-1] = 0;
+			TCHAR* pszParent = _tcsrchr(szPath, _T('\\'));
+			if (pszParent && pszParent[1])
+				pszBase = pszParent + 1;
+			else if (szPath[0])
+				pszBase = szPath;
+		}
+	}
+	CopyText(pszTitle, nTitle, pszBase);
+}
+
+// short name made from a title: lower case letters and digits, up to the first '-', '(' or '['
+static void ShortNameFromTitle(TCHAR* pszName, UINT32 nName, const TCHAR* pszTitle)
+{
+	UINT32 nLen = 0;
+	for (INT32 i = 0; pszTitle[i] && nLen < 32 && nLen + 1 < nName; i++) {
+		TCHAR c = _totlower(pszTitle[i]);
+		if (c == _T('-') || c == _T('(') || c == _T('[')) break;
+		if ((c >= _T('a') && c <= _T('z')) || (c >= _T('0') && c <= _T('9')))
+			pszName[nLen++] = c;
+	}
+	pszName[nLen] = 0;
+	if (!nLen)
+		CopyText(pszName, nName, _T("unknown"));
+}
+
+// 0x5345 is shared by many homebrew games of the same author, only Blue And Red is listed
+static INT32 IsBlueAndRedFile(const TCHAR* pszPath)
+{
+	const TCHAR* pszBase = PathBaseName(pszPath);
+	return FindTextI(pszBase, _T("blue")) && FindTextI(pszBase, _T("red"));
 }
 
 static UINT32 ReadLE32(const UINT8* pData)
@@ -152,7 +221,7 @@ static UINT32 ReviseNeoID(UINT32 nID, const UINT8* pDate, const UINT8* pData, IN
 		else if (pDate[0] == 126 && pDate[1] ==  6 && pDate[2] ==  1) nID |= 0x4000;																// Samurai Shodown RPG (Simplified Chinese Translation v1.1)
 		else if (FindTextI(pszPath, _T("FR")) || FindTextI(pszPath, _T("French"))) nID |= 0x2000;													// Samurai Shodown RPG (FR)
 	}
-	if (nID == 0x5345 && (!strcmp(pszVolume, "BLUEANDREDFIGHTTHEROBOTS") || FindTextI(pszPath, _T("NTSC")))) nID = 0x5346;							// Blue And Red - Fight The Robots! (NTSC)
+	if (nID == 0x5345 && (!strcmp(pszVolume, "BLUEANDREDFIGHTTHEROBOTS") || (IsBlueAndRedFile(pszPath) && FindTextI(PathBaseName(pszPath), _T("NTSC"))))) nID = 0x5346;	// Blue And Red - Fight The Robots! (NTSC)
 	if (nID == 0x1234 && pDate[0] == 105 && pDate[1] ==  4 && pDate[2] == 25) nID = 0x2234;															// Neo Puzzle League
 	if (nID == 0x1234 && pDate[0] == 124 && pDate[1] == 12 && pDate[2] ==  2) nID = 0x2235;															// Neo Tetris
 	if (nID == 0x1234 && pDate[0] == 112 && pDate[1] ==  3 && pDate[2] ==  4) nID = 0x2236;															// NGD::ARK
@@ -353,29 +422,111 @@ static INT32 IdentifyPlatform(CDImage* pImage, CDListResult* pResult)
 	return 0;
 }
 
-static const sega_cd_game* FindSegaCDGame(const TCHAR* pszSha1)
+// region of the disc security code, as checked by the bios (U, E or J)
+static TCHAR SegaCDSecurityRegion(const UINT8* pSector)
+{
+	switch (pSector[0x20b]) {
+		case 0x64: return _T('E');
+		case 0xa1: return _T('J');
+	}
+	return _T('U');
+}
+
+// text field of the disc header, trailing spaces removed
+static void SegaCDHeaderField(const UINT8* pSector, INT32 nOffset, INT32 nLen, char* pszText)
+{
+	memcpy(pszText, pSector + nOffset, nLen);
+	while (nLen > 0 && (pszText[nLen - 1] == ' ' || pszText[nLen - 1] == 0)) nLen--;
+	pszText[nLen] = 0;
+}
+
+static void SegaCDSerial(const UINT8* pSector, char* pszSerial)
+{
+	SegaCDHeaderField(pSector, 0x180, 14, pszSerial);
+}
+
+static INT32 SegaCDFieldMatch(const char* pszHeader, const TCHAR* pszEntry)
+{
+	INT32 i = 0;
+	for (; pszEntry[i]; i++) {
+		if (pszHeader[i] != (char)pszEntry[i]) return 0;
+	}
+	return pszHeader[i] == 0;
+}
+
+// discs can share the same toc: the product code, the date and the security code region of
+// the disc header (sector 0, NULL when unreadable) tell them apart
+static const sega_cd_game* FindSegaCDGame(const TCHAR* pszSha1, const UINT8* pHeader)
 {
 	if (!pszSha1 || !pszSha1[0])
 		return NULL;
 
-	for (UINT32 i = 0; i < sizeof(segacd_games) / sizeof(segacd_games[0]); i++) {
-		if (segacd_games[i].sha1[0] && !_tcscmp(segacd_games[i].sha1, pszSha1))
-			return &segacd_games[i];
+	TCHAR cRegion = pHeader ? SegaCDSecurityRegion(pHeader) : _T('U');
+	char szSerial[16] = { 0 };
+	char szDate[20] = { 0 };
+	if (pHeader) {
+		SegaCDSerial(pHeader, szSerial);
+		SegaCDHeaderField(pHeader, 0x110, 16, szDate);
 	}
-	return NULL;
+
+	const sega_cd_game* pFound = NULL;
+	INT32 nBest = -100;
+	for (UINT32 i = 0; i < sizeof(segacd_games) / sizeof(segacd_games[0]); i++) {
+		const sega_cd_game* pGame = &segacd_games[i];
+		if (!pGame->sha1[0] || _tcscmp(pGame->sha1, pszSha1))
+			continue;
+
+		INT32 nScore = 0;
+		if (pGame->serial) {
+			nScore += (pHeader && SegaCDFieldMatch(szSerial, pGame->serial)) ? 8 : -16;
+		}
+		if (pGame->date) {
+			nScore += (pHeader && SegaCDFieldMatch(szDate, pGame->date)) ? 4 : -8;
+		}
+		if (pGame->region) {
+			nScore += (pGame->region[0] == cRegion) ? 2 : -1;
+		}
+		if (nScore > nBest) {
+			nBest = nScore;
+			pFound = pGame;
+		}
+	}
+	return pFound;
 }
 
-static void FillNeoMetadata(CDListResult* pResult)
+// ids that homebrew shares with a listed game: only the revisions of ReviseNeoID() tell those
+// discs apart, an id still left here belongs to an unknown disc and not to the listed game
+static INT32 NeoIDAmbiguous(UINT32 nID, const TCHAR* pszPath)
 {
-	NGCDGAME* pGame = GetNeoGeoCDInfo(pResult->nNeoID);
-	if (!pGame)
-		return;
+	if (nID == 0x0000) return 1;																	// no id, "Empty Placeholder"
+	if (nID == 0x1234) return !FindTextI(PathBaseName(pszPath), _T("thunder"));						// homebrew default id, Neo Thunder
+	if (nID == 0x5345) return !IsBlueAndRedFile(pszPath);											// one author's id, Blue And Red (PAL)
+	return 0;
+}
+
+// database entry of the disc, NULL for unrecognized discs
+static NGCDGAME* FindNeoGame(UINT32 nID, const TCHAR* pszPath)
+{
+	return NeoIDAmbiguous(nID, pszPath) ? NULL : GetNeoGeoCDInfo(nID);
+}
+
+// returns 1 when the disc is in the database, unrecognized discs are named after the image file
+static INT32 FillNeoMetadata(CDListResult* pResult, const TCHAR* pszPath)
+{
+	CopyText(pResult->Metadata.szDescriptor, CDLIST_TEXT_SIZE, _T("Neo Geo CD program header"));
+
+	NGCDGAME* pGame = FindNeoGame(pResult->nNeoID, pszPath);
+	if (!pGame) {
+		TitleFromPath(pResult->Metadata.szTitle, CDLIST_TEXT_SIZE, pszPath);
+		ShortNameFromTitle(pResult->Metadata.szName, CDLIST_TEXT_SIZE, pResult->Metadata.szTitle);
+		return 0;
+	}
 
 	CopyText(pResult->Metadata.szName,       CDLIST_TEXT_SIZE, pGame->pszName);
 	CopyText(pResult->Metadata.szTitle,      CDLIST_TEXT_SIZE, pGame->pszTitle);
 	CopyText(pResult->Metadata.szYear,       32,               pGame->pszYear);
 	CopyText(pResult->Metadata.szCompany,    CDLIST_TEXT_SIZE, pGame->pszCompany);
-	CopyText(pResult->Metadata.szDescriptor, CDLIST_TEXT_SIZE, _T("Neo Geo CD program header"));
+	return 1;
 }
 
 INT32 CDListIdentifyEx(const TCHAR* pszPath, CDListResult* pResult, UINT32 nFlags, CDListCancelCallback pCancelCallback, CDListSourceCallback pSourceCallback, void* pUser)
@@ -402,7 +553,7 @@ INT32 CDListIdentifyEx(const TCHAR* pszPath, CDListResult* pResult, UINT32 nFlag
 
 	INT32 bCancelled = 0;
 
-	UINT8 sha1s[40] = { 0, };
+	UINT8 sha1s[41] = { 0, };	// 40 hex digits + terminator
 	if (!CDImageGetTOCSha1(pImage, sha1s)) {
 		_tcscpy(pResult->szTOCSha1, _AtoT((char *)sha1s));
 		//bprintf(0, _T("CDImageGetTOCSha1() res %x  sha1s[%s]  %s\n"), res, pResult->szTOCSha1, pszPath);
@@ -415,9 +566,8 @@ INT32 CDListIdentifyEx(const TCHAR* pszPath, CDListResult* pResult, UINT32 nFlag
 
 	if (IdentifyNeo(pImage, pszPath, pResult)) {
 		pResult->nPlatform   = CDLIST_PLATFORM_NEOCD;
-		pResult->nSource     = CDLIST_SOURCE_GAMEDB;
 		pResult->nConfidence = CDLIST_CONFIDENCE_EXACT;
-		FillNeoMetadata(pResult);
+		pResult->nSource     = FillNeoMetadata(pResult, pszPath) ? CDLIST_SOURCE_GAMEDB : CDLIST_SOURCE_MAGIC;
 	} else {
 		IdentifyPlatform(pImage, pResult);
 
@@ -438,7 +588,11 @@ INT32 CDListIdentifyEx(const TCHAR* pszPath, CDListResult* pResult, UINT32 nFlag
 		}
 
 		if (pResult->nPlatform == CDLIST_PLATFORM_SEGACD) {
-			const sega_cd_game* pGame = FindSegaCDGame(pResult->szTOCSha1);
+			UINT8 sector[2448] = { 0 };
+			INT32 nSize = 0;
+			const CDImageTrack* pTrack = FindDataTrack(pImage);
+			INT32 bHeader = (pTrack && ReadSector(pImage, pTrack->nIndex1LBA, sector, &nSize) && nSize >= 0x200);
+			const sega_cd_game* pGame = FindSegaCDGame(pResult->szTOCSha1, bHeader ? sector : NULL);
 			if (pGame) {
 				CopyText(pResult->Metadata.szTitle,   CDLIST_TEXT_SIZE, pGame->name);
 				CopyText(pResult->Metadata.szName,    CDLIST_TEXT_SIZE, pGame->id);
@@ -482,7 +636,30 @@ INT32 GetNeoGeoCD_Identifier()
 
 	CDListResult Result;
 	if (CDListIdentify(pszPath, &Result) && Result.nPlatform == CDLIST_PLATFORM_NEOCD) {
-		GetNeoCDTitle(Result.nNeoID);
+		if (Result.nSource == CDLIST_SOURCE_GAMEDB) {
+			GetNeoCDTitle(Result.nNeoID);
+			return 1;
+		}
+
+		// unrecognized disc (homebrew): title and short name from the image file name
+		FreeNGCDGame(&pNeoGame);
+		NGCDGAME* pGame = (NGCDGAME*)calloc(1, sizeof(NGCDGAME));
+		if (!pGame)
+			return 0;
+
+		pGame->id         = Result.nNeoID;
+		pGame->pszName    = DuplicateText(Result.Metadata.szName);
+		pGame->pszTitle   = DuplicateText(Result.Metadata.szTitle);
+		pGame->pszYear    = DuplicateText(_T(""));
+		pGame->pszCompany = DuplicateText(_T(""));
+		if (!pGame->pszName || !pGame->pszTitle || !pGame->pszYear || !pGame->pszCompany) {
+			FreeNGCDGame(&pGame);
+			return 0;
+		}
+		bprintf(PRINT_NORMAL, _T("    Unrecognized disc, NGH id %04X\n"), pGame->id);
+		bprintf(PRINT_NORMAL, _T("    Title: %s\n"    ), pGame->pszTitle);
+		bprintf(PRINT_NORMAL, _T("    Shortname: %s\n"), pGame->pszName);
+		pNeoGame = pGame;
 		return 1;
 	}
 	return 0;
@@ -656,6 +833,7 @@ void PceCDInfo_Exit()
 
 #ifdef BUILD_MEGADRIVE
 static CDListMetadata SegaCdInfo;
+static TCHAR szSegaCdNVRAM[CDLIST_TEXT_SIZE];
 static INT32 nSegaCdInfoValid = 0;
 
 static INT32 IsSegaCD()
@@ -666,6 +844,10 @@ static INT32 IsSegaCD()
 INT32 SegaCDInfo_Init()
 {
 	SegaCDInfo_Exit();
+
+	if (!bCDInfoChangingDisc) {
+		szCDInfoNVRAMKeep[0] = 0;
+	}
 
 	if (!IsSegaCD() || !CDEmuImage[0]) {
 		return 0;
@@ -698,13 +880,25 @@ INT32 SegaCDInfo_Init()
 		_tcscpy(SegaCdInfo.szName, _T("unknown"));
 	}
 
-	const sega_cd_game* pGame = FindSegaCDGame(ANSIToTCHAR((char*)CDEmuImageTOCSHA1, NULL, 0));
+	UINT8 sector[2048] = { 0 };
+	INT32 bHeader = (CDEmuReadDataSector(0, sector) == 0);
+	if (bHeader) {
+		char szSerial[16], szDate[20];
+		TCHAR szSerialT[16], szDateT[20];
+		SegaCDSerial(sector, szSerial);
+		SegaCDHeaderField(sector, 0x110, 16, szDate);
+		for (INT32 i = 0; i < 16; i++) szSerialT[i] = (UINT8)szSerial[i];
+		for (INT32 i = 0; i < 20; i++) szDateT[i] = (UINT8)szDate[i];
+		bprintf(0, _T("Disc Serial: %s, region %c, date %s\n"), szSerialT, SegaCDSecurityRegion(sector), szDateT);
+	}
+	const sega_cd_game* pGame = FindSegaCDGame(ANSIToTCHAR((char*)CDEmuImageTOCSHA1, NULL, 0), bHeader ? sector : NULL);
 	if (pGame) {
 		bprintf(0, _T("segacdlist_games db: found entry %s\n"), pGame->id);
 		CopyText(SegaCdInfo.szTitle,   CDLIST_TEXT_SIZE, pGame->name);
 		CopyText(SegaCdInfo.szName,    CDLIST_TEXT_SIZE, pGame->id);
 		CopyText(SegaCdInfo.szYear,    32,               pGame->year);
 		CopyText(SegaCdInfo.szCompany, CDLIST_TEXT_SIZE, pGame->company);
+		if (pGame->nvram) CopyText(szSegaCdNVRAM, CDLIST_TEXT_SIZE, pGame->nvram);
 	} else {
 		CDListResult Result;
 		if (CDListIdentifyEx(CDEmuImage, &Result, CDLIST_IDENTIFY_FAST, NULL, NULL, NULL) && Result.nPlatform == CDLIST_PLATFORM_SEGACD && Result.Metadata.szTitle[0]) {
@@ -742,6 +936,7 @@ TCHAR* SegaCDInfo_Text(INT32 nText)
 void SegaCDInfo_Exit()
 {
 	memset(&SegaCdInfo, 0, sizeof(SegaCdInfo));
+	szSegaCdNVRAM[0] = 0;
 	nSegaCdInfoValid = 0;
 }
 #endif
@@ -775,3 +970,100 @@ TCHAR *CDInfo_GamePrefix()
 	return buffer;
 }
 
+// name of the nvram file, shared by the discs of a multi-disc game
+TCHAR *CDInfo_NVRAMPrefix()
+{
+	if (szCDInfoNVRAMKeep[0] && nCDInfoNVRAMKeepType == CDGameType()) {
+		return szCDInfoNVRAMKeep;
+	}
+
+#ifdef BUILD_MEGADRIVE
+	if (CDGameType() == CDGAME_SEGACD && nSegaCdInfoValid && szSegaCdNVRAM[0]) {
+		static TCHAR buffer[CDLIST_TEXT_SIZE + 8];
+		_stprintf(buffer, _T("segacd_%s"), szSegaCdNVRAM);
+		return buffer;
+	}
+#endif
+
+	return CDInfo_GamePrefix();
+}
+
+// ----------------------------------------------------------------------------
+// multi-disc games: discs of the same game share a group name (the nvram group for sega cd)
+
+// group of an image, for the cd system of the running driver
+INT32 CDInfo_ImageDiscGroup(const TCHAR* pszPath, TCHAR* pszGroup, UINT32 nGroupLen, TCHAR* pszTitle, UINT32 nTitleLen)
+{
+	if (pszGroup && nGroupLen) pszGroup[0] = 0;
+	if (pszTitle && nTitleLen) pszTitle[0] = 0;
+
+	if (!pszPath || !pszPath[0])
+		return 0;
+
+	INT32 nFound = 0;
+
+#ifdef BUILD_MEGADRIVE
+	if (CDGameType() == CDGAME_SEGACD) {
+		CDImage* pImage = CDImageOpen(pszPath);
+		if (!pImage)
+			return 0;
+
+		UINT8 sha1s[41] = { 0, };
+		if (!CDImageGetTOCSha1(pImage, sha1s)) {
+			UINT8 sector[2448] = { 0 };
+			INT32 nSize = 0;
+			const CDImageTrack* pTrack = FindDataTrack(pImage);
+			INT32 bHeader = (pTrack && ReadSector(pImage, pTrack->nIndex1LBA, sector, &nSize) && nSize >= 0x200);
+			const sega_cd_game* pGame = FindSegaCDGame(_AtoT((char*)sha1s), bHeader ? sector : NULL);
+			if (pGame && pGame->nvram) {
+				if (pszGroup) CopyText(pszGroup, nGroupLen, pGame->nvram);
+				if (pszTitle) CopyText(pszTitle, nTitleLen, pGame->name);
+				nFound = 1;
+			}
+		}
+		CDImageClose(pImage);
+	}
+#endif
+
+	return nFound;
+}
+
+// group of the running disc, NULL when it isn't part of a multi-disc game
+const TCHAR* CDInfo_DiscGroup()
+{
+#ifdef BUILD_MEGADRIVE
+	if (CDGameType() == CDGAME_SEGACD && nSegaCdInfoValid && szSegaCdNVRAM[0]) {
+		return szSegaCdNVRAM;
+	}
+#endif
+
+	return NULL;
+}
+
+// puts another disc in the drive, the driver sees the tray being opened and closed.
+// the game info follows the new disc, the nvram file stays the one of the session.
+INT32 CDInfo_ChangeDisc(const TCHAR* pszPath)
+{
+	if (!CDEmuIsTraySupported())
+		return 1;
+
+	TCHAR szKeep[CDLIST_TEXT_SIZE + 8];
+	CopyText(szKeep, CDLIST_TEXT_SIZE + 8, CDInfo_NVRAMPrefix());
+	INT32 nType = CDGameType();
+
+	if (CDEmuChangeImage(pszPath))
+		return 1;
+
+	bCDInfoChangingDisc = 1;
+	switch (nType) {
+		case CDGAME_NEOGEO:	NeoCDInfo_Init(); break;
+		case CDGAME_PCE:	PceCDInfo_Init(); break;
+		case CDGAME_SEGACD:	SegaCDInfo_Init(); break;
+	}
+	bCDInfoChangingDisc = 0;
+
+	CopyText(szCDInfoNVRAMKeep, CDLIST_TEXT_SIZE + 8, szKeep);
+	nCDInfoNVRAMKeepType = nType;
+
+	return 0;
+}
